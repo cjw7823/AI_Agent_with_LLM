@@ -43,10 +43,10 @@ while True:
 
             if tool_name == "get_current_time":
                 messages.append({
-                    "role": "function",
+                    "role": "tool",
                     "tool_call_id":tool_call_id,
                     "name": tool_name,
-                    "content":get_current_time(timezone=arguments['timezone'])
+                    "content":str(get_current_time(timezone=arguments['timezone']))
                 })
 
         messages.append({"role":"system", "content": "이제 주어진 결과를 바탕으로 답변할 차례다."})

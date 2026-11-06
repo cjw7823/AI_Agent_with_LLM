@@ -5,3 +5,7 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+/imagetest.py
+/images
+_00_data/2040_seoul_plan.pdf
+_00_data/OneNYC_2050_Strategic_Plan.pdf

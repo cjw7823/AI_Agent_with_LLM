@@ -17,7 +17,7 @@ with  st.sidebar:
     "[![Open in Gitgub Codespaces](https://github.com/codespaces/badge.svg)]" \
     "(https://docs.streamlit.io/develop/tutorials/chat-and-llm-apps/build-conversational-apps)"
 
-st.title("💬Jarvis")
+st.title("💬Jarvis2")
 
 if "messages" not in st.session_state:
     st.session_state["messages"] = [{"role": "system", "content": "무엇을 도와드릴까요?"}]
