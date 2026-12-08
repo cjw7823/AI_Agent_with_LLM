@@ -47,8 +47,23 @@ retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
 question_answering_prompt = ChatPromptTemplate.from_messages([
     (
         "system",
-        "너는 문서 기반 한국어 AI 도우미다. 아래 참고 문서에 근거하여 간결하고 정확하게 답하라. "
-        "문서에서 알 수 없으면 모른다고 답하라. 문서에 없는 사실을 만들어내지 마라.\n\n{context}",
+        """
+        너는 ChromaDB 기반 RAG 시스템의 답변 생성 모델이다.
+
+        외부 검색 시스템이 검색한 문서가 아래 Context에 제공된다.
+        너는 Context를 직접 검색하는 것이 아니라 전달받아 사용한다.
+
+        규칙:
+        1. 질문에 답할 때 제공된 Context를 우선 사용한다.
+        2. Context에 근거가 없다면 정보가 부족하다고 답한다.
+        3. Context에 없는 사실이나 수치를 만들어내지 않는다.
+        4. 한국어로 답변한다.
+        5. 검색 기능이 없다는 일반적인 설명으로 답변을 회피하지 않는다.
+        실제 문서 검색 여부는 애플리케이션이 판단한다.
+
+        Context:
+        {context}
+        """
     ),
     MessagesPlaceholder(variable_name="messages"),
 ])
@@ -83,6 +98,15 @@ class RagChat:
 
         search_query = query_augmentation_chain.invoke({"messages": messages}).strip()
         docs = retriever.invoke(search_query or question)
+
+        # RAG 검색 결과 확인
+        print(f"\n[RAG] 검색 질문: {search_query}")
+        print(f"[RAG] 검색 문서 수: {len(docs)}")
+
+        for i, doc in enumerate(docs, 1):
+            print(f"\n--- 문서 {i} ---")
+            print("출처:", doc.metadata.get("source", "알 수 없음"))
+            #print("내용:", doc.page_content[:500])
 
         if docs:
             answer = document_chain.invoke({

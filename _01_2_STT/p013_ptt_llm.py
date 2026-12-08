@@ -5,6 +5,10 @@ import sysconfig
 from pathlib import Path
 from queue import Queue
 from threading import Lock
+import shutil
+import subprocess
+import time
+from urllib.request import urlopen
 
 import numpy as np
 import sounddevice as sd
@@ -33,6 +37,53 @@ def configure_cuda_paths():
         if hasattr(os, "add_dll_directory"):
             handles.append(os.add_dll_directory(str(path)))
     return handles
+
+
+def ensure_ollama():
+    """기존 Ollama 서버가 없으면 실행한다. Ollama 설치는 필요하다."""
+    endpoint = "http://127.0.0.1:11434/api/version"
+
+    def healthy():
+        try:
+            with urlopen(endpoint, timeout=1) as response:
+                return response.status == 200
+        except OSError:
+            return False
+
+    if healthy():
+        print("Ollama 서버 연결됨")
+        return
+
+    executable = shutil.which("ollama")
+    if executable is None and os.name == "nt":
+        candidate = Path.home() / "AppData/Local/Programs/Ollama/ollama.exe"
+        if candidate.is_file():
+            executable = str(candidate)
+
+    if executable is None:
+        raise RuntimeError("Ollama 실행 파일을 찾을 수 없습니다. Ollama를 먼저 설치하세요.")
+
+    print("Ollama 서버 자동 실행 중...")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    process = subprocess.Popen(
+        [executable, "serve"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+
+    for _ in range(30):
+        if healthy():
+            print("Ollama 서버 준비 완료")
+            return
+        if process.poll() is not None:
+            raise RuntimeError(
+                "Ollama 서버가 종료되었습니다. 터미널에서 'ollama serve'를 직접 실행해 오류를 확인하세요."
+            )
+        time.sleep(0.5)
+
+    raise RuntimeError("Ollama 서버 시작 시간 초과: 'ollama serve'를 직접 실행해 확인하세요.")
 
 
 class PTTRecorder:
@@ -105,6 +156,7 @@ def main():
 
     import torch
     from faster_whisper import WhisperModel
+    ensure_ollama()
     from p014_retriever import RagChat, OLLAMA_MODEL
 
     device = "cuda" if USE_GPU and torch.cuda.is_available() else "cpu"
@@ -160,7 +212,7 @@ def main():
                 print(f"질문: {question}")
                 try:
                     answer = rag.ask(question)
-                    print(f"AI: {answer}\n")
+                    print(f"\nAI: {answer}\n")
                 except Exception as exc:
                     print(f"RAG/LLM 처리 실패: {exc}")
 
