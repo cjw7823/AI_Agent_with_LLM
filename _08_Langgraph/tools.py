@@ -4,6 +4,7 @@ from langchain_community.document_loaders import WebBaseLoader
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
+from sklearn.metrics.pairwise import cosine_similarity
 
 from datetime import datetime
 import json, os
@@ -141,14 +142,36 @@ def add_web_pages_json_to_chroma(json_file, chunk_size= 1000, chunk_overlap = 10
     )
 
 @tool
-def retrieve(query: str, top_k: int=5):
+def retrieve(query: str, top_k: int = 5, minimum_similarity: float | None = None):
     """
-    주어진 query에 대해 백터 검색을 수행하고, 결과를 반환한다.
+    벡터 DB에서 관련 문서를 찾고, 기준값이 주어지면 코사인 유사도가 그 이상인 문서만 반환한다.
     """
-    retriever = vectorstore.as_retriever(search_kwargs={'k':top_k})
-    retrieved_docs = retriever.invoke(query)
+    if minimum_similarity is None:
+        retriever = vectorstore.as_retriever(search_kwargs={"k": top_k})
+        return retriever.invoke(query)
 
-    return retrieved_docs
+    query_embedding = embedding.embed_query(query)
+    results = vectorstore._collection.query(
+        query_embeddings=[query_embedding],
+        n_results=top_k,
+        include=["documents", "metadatas", "embeddings"],
+    )
+    ids = results["ids"][0]
+    if not ids:
+        return []
+
+    similarities = cosine_similarity([query_embedding], results["embeddings"][0])[0]
+    documents = []
+    for content, metadata, doc_id, similarity in zip(
+        results["documents"][0],
+        results["metadatas"][0],
+        ids,
+        similarities,
+        strict=True,
+    ):
+        if content and content.strip() and similarity >= minimum_similarity:
+            documents.append(Document(page_content=content, metadata=metadata or {}, id=doc_id))
+    return documents
 
 if __name__ =="__main__":
     # results, resources_json_path = web_search.invoke("2026년 한국 영화 시장 전망")

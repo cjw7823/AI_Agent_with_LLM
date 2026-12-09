@@ -10,6 +10,7 @@ from utils import save_state, get_outline, save_outline
 from models import Task
 from tools import retrieve, web_search, add_web_pages_json_to_chroma
 from datetime import datetime
+from itertools import zip_longest
 import os
 
 filename = os.path.basename(__file__)#현재 파일명
@@ -20,12 +21,104 @@ current_path = os.path.dirname(absolute_path)
 from langchain_ollama import ChatOllama
 #llm = ChatOllama(model='deepseek-r1:8b')
 #llm = ChatOllama(model="phi4-mini:latest", temperature=0)
-llm = ChatOllama(model="qwen3:4b-instruct", temperature=0)
+llm = ChatOllama(model="qwen3:4b-instruct")
+MINIMUM_VECTOR_SIMILARITY = 0.50
 
 class State(TypedDict):
     messages: List[AnyMessage | str]
     task_history: List[Task]
     references: dict
+    user_request: str
+    ai_recommendation: str
+    web_search_attempted: bool
+    supervisor_call_count: int
+
+def user_dialogue(messages):
+    """최근 사용자 발언과 그 직전 문답만 발언 순서대로 전달한다."""
+    dialogue = []
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            role = "사용자"
+        elif getattr(message, "name", None) == "communicator":
+            role = "팀"
+        else:
+            continue
+        content = message.content if not dialogue else message.content[-400:]
+        dialogue.append(f"{role}: {content}")
+        if len(dialogue) == 3:
+            break
+    return "\n".join(reversed(dialogue))
+
+
+def turn_progress(messages):
+    """이번 요청에서 완료한 목차 작성과 최근 벡터·웹 검색 결과를 전달한다."""
+    progress = {}
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            break
+        for tag in ("[Content Strategist]", "[VECTOR SEARCH AGENT]", "[WEB SEARCH AGENT]"):
+            if tag not in progress and isinstance(message, AIMessage) and message.content.startswith(tag):
+                progress[tag] = message.content[:400]
+    return "\n".join(reversed(progress.values())) or "아직 수행한 작업 없음"
+
+
+def outline_headings():
+    outline = get_outline(current_path)
+    headings = [line for line in outline.splitlines() if line.lstrip().startswith("#")]
+    return ("\n".join(headings) or outline)[:600]
+
+
+def reference_excerpts(references):
+    docs = references.get("docs", [])
+    if not docs:
+        return "확보한 자료 없음"
+    excerpts = []
+    for doc in docs[:4]:
+        source = doc.metadata.get("source", "")
+        excerpts.append(f"{doc.page_content[:350]}\n출처: {source}")
+    return f"전체 {len(docs)}개 중 {len(excerpts)}개 발췌\n" + "\n\n".join(excerpts)
+
+
+def business_analyst(state: State):
+    print("\n\n================== BUSINESS ANALYST ==================")
+
+    business_analyst_system_prompt = PromptTemplate.from_template(
+        """
+        사용자와 팀의 대화에서 최신 요청과 유지해야 할 조건을 파악하라.
+        진행 상황과 피드백을 보고 목표와 다음 작업을 사용자 언어로 한 문장씩 작성하라.
+        목차가 완성되면 결과를 보고한다. 본문 집필 요청은 커뮤니케이터에게 전달한다.
+        사용자와 팀의 대화: {dialogue}
+        이전 요구사항: {previous_user_request}
+        현재 목차 제목들: {outline}
+        이번 요청 진행 상황: {progress}
+        최근 작업 피드백: {ai_recommendation}
+        참고자료 발췌: {references}
+        """
+    )
+
+    # 분석 결과는 다음 노드들의 입력에 들어가는 짧은 작업 지시다.
+    analyst_llm = llm.model_copy(update={"num_predict": 256})
+    ba_chain = business_analyst_system_prompt | analyst_llm | StrOutputParser()
+
+    messages = state["messages"]
+    inputs = {
+        "ai_recommendation": state.get("ai_recommendation") or "없음",
+        "previous_user_request": state.get("user_request") or "없음",
+        "references": reference_excerpts(state.get("references", {})),
+        "outline": outline_headings(),
+        "progress": turn_progress(messages),
+        "dialogue": user_dialogue(messages),
+    }
+    user_request = ba_chain.invoke(inputs)
+
+    business_analyst_message = f"[Business Analyst] {user_request}"
+    print(business_analyst_message)
+    messages.append(AIMessage(business_analyst_message))
+
+    save_state(current_path, state)
+
+    return {"messages" : messages, "user_request": user_request, "ai_recommendation": ""}
+
 
 def supervisor(state: State):
     print("\n\n================== SUPERVISOR ==================")
@@ -35,36 +128,46 @@ def supervisor(state: State):
         너는 책 집필 팀의 supervisor다. 가장 최근 사용자 요청을 기준으로 다음에 실행할 에이전트 하나를 고른다.
         이전 대화와 목차는 요청의 맥락을 파악하는 데 사용한다. 기존 목차는 사용자의 요청에 따라 수정할 수 있는 초안이다.
 
-        아래 기준을 위에서부터 적용한다.
-        1. 인사, 잡담, 책과 무관한 질문, 진행 상황이나 기존 목차에 대한 질문은 communicator를 선택한다.
-           책 주제나 요청이 아직 정해지지 않았으면 communicator가 필요한 정보를 묻게 한다.
-           예를 들어 목차나 앞선 대화 없이 사용자가 책을 쓰고 싶다고만 하면 책 주제를 먼저 물어본다.
-        2. 사용자가 프로젝트에 저장한 참고자료나 벡터 DB를 찾아 달라고 한 경우에만 vector_search_agent를 선택한다.
-           문서의 저장 여부는 검색 결과로 확인한다.
-        3. 책 작업을 위해 구체적인 주제의 자료 조사나 최신 공개 정보 확인을 요청하면 web_search_agent를 선택한다.
-           특정 보고서나 문서 제목만 제시한 경우에도 출처가 지정되지 않았다면 웹에서 찾아본다.
-           예를 들어 "책에 넣을 아폴로 11호 보고서를 찾아 줘"는 web_search_agent를 선택한다.
-        4. 책 주제를 알 수 있고 사용자가 목차 작성이나 수정을 원하면 content_strategist를 선택한다.
-        5. 위 조건으로 다음 작업을 판단하기 어려우면 communicator를 선택한다.
-
+        supervisor가 활용할 수 있는 agent는 다음과 같다.
+        - content_strategist: 작성 또는 수정 요청이 명확하고 필요한 정보가 확보됐을 때 목차를 작성한다.
+        - communicator: 인사나 일반 질문에 답하고, 목차 작성 결과를 보고하거나 불명확한 요구사항을 확인한다.
+        - vector_search_agent: 현재 요청에 자료 조사가 필요할 때 벡터 DB를 검색한다. 검색 결과가 부족하면 그래프가 웹 검색으로 이어진다.
+        
         Task 하나를 반환한다. agent에는 선택한 에이전트 이름을 적고, description에는 이번에 할 일을 한 문장으로 적는다.
         done은 false, done_at은 빈 문자열로 반환한다.
         -----------------------------
-        previous_outline: {outline}
-        -----------------------------
-        messages: {messages}
+        사용자와 팀의 대화: {dialogue}
+        분석가가 정리한 요청과 다음 작업: {user_request}
+        이번 요청 진행 상황: {progress}
+        현재 목차 제목들: {outline}
+        목차 리뷰 후 필요한 보완이 없으면 communicator로 보고한다. 기존 목차 조회도 communicator가 답한다.
+        본문 집필 요청도 communicator로 보내 현재 지원하는 작업 범위를 안내한다.
         """
     )
 
     messages = state.get("messages", [])
-    inputs = {
-        "messages" : messages,
-        "outline" : get_outline(current_path)
-    }
-
-    supervisor_llm = llm.model_copy(update={"num_predict": 256})
-    supervisor_chain = supervisor_system_prompt | supervisor_llm.with_structured_output(Task)
-    task = supervisor_chain.invoke(inputs)
+    supervisor_call_count = state.get("supervisor_call_count", 0)
+    if supervisor_call_count>2:
+        print("Supervisor 호출 횟수 초과: Communicator 호출")
+        task = Task(
+            agent="communicator",
+            done=False,
+            description="현재까지의 진행 상황을 사용자에게 보고한다.",
+            done_at="",
+        )
+    else:
+        inputs = {
+            "dialogue": user_dialogue(messages),
+            "user_request": state.get("user_request", ""),
+            "progress": turn_progress(messages),
+            "outline": outline_headings(),
+        }
+        supervisor_llm = llm.model_copy(update={"num_predict": 256})
+        supervisor_chain = supervisor_system_prompt | supervisor_llm.with_structured_output(Task)
+        task = supervisor_chain.invoke(inputs)
+        if task.agent == "web_search_agent":
+            task = task.model_copy(update={"agent": "vector_search_agent"})
+    
     task_history = state.get("task_history", [])
     task_history.append(task)
 
@@ -72,7 +175,7 @@ def supervisor(state: State):
     messages.append(supervisor_message)
     print(supervisor_message.content)
 
-    return { "messages" : messages, "task_history" : task_history}
+    return { "messages" : messages, "task_history" : task_history, "supervisor_call_count" : supervisor_call_count + 1}
 
 def supervisor_router(state: State):
     task = state["task_history"][-1]
@@ -88,59 +191,51 @@ def vector_search_agent(state: State):
 
     vector_search_system_prompt = PromptTemplate.from_template(
         """
-        너는 다란 AI Agent 들이 수행한 작업을 바탕으로,
-        목차(outline) 작성에 필요한 정보를 벡터 검색을 통해 찾아내는 Agent이다.
-
-        현재 목차(outline)를 작성하는 데 필요한 정보를 확보하기 위해,
-        다음 내용을 활용해 적절한 벡터 검색을 수행하라.
-
-        - 검색 목적: {mission}
-        --------------------------
-        - 과거 검색 내용: {references}
-        --------------------------
-        - 이전 대화 내용: {messages}
-        --------------------------
-        - 목차(outline): {outline}
-        --------------------------
+        검색 목적에 맞는 검색어로 retrieve를 호출하라.
+        검색 목적: {mission}
+        최근 검색어: {queries}
+        목차 제목들: {outline}
         """
     )
 
     mission = task.description
     references = state.get("references", {"queries":[],"docs":[]})
     messages = state["messages"]
-    outline = get_outline(current_path)
-
     inputs = {
-        "mission":mission,
-        "references":references,
-        "messages":messages,
-        "outline":outline
+        "mission": mission,
+        "queries": references["queries"][-5:],
+        "outline": outline_headings(),
     }
 
     llm_with_retriever = llm.bind_tools([retrieve])
     vector_search_chain = vector_search_system_prompt | llm_with_retriever
 
     search_plans = vector_search_chain.invoke(inputs)
-    for tool_call in search_plans.tool_calls:
-        print('--------------------------', tool_call)
-        args = tool_call["args"]
+    search_arguments = [call["args"] for call in search_plans.tool_calls] or [{"query": mission}]
+    queries = []
+    missing_queries = []
+    results_by_query = []
+    for args in search_arguments:
         query = args["query"]
-        retrieved_docs = retrieve.invoke(args)
+        documents = retrieve.invoke({**args, "minimum_similarity": MINIMUM_VECTOR_SIMILARITY})
 
-        references["queries"].append(query)
-        references["docs"] += retrieved_docs
+        queries.append(query)
+        results_by_query.append(documents)
+        if not documents:
+            missing_queries.append(query)
 
     unique_docs = []
     unique_page_contents = set()
 
-    for doc in references["docs"]:
+    # 각 검색어의 1순위 결과를 먼저 모아 한 검색어가 발췌를 독점하지 않게 한다.
+    matched_docs = [doc for rank in zip_longest(*results_by_query) for doc in rank if doc is not None]
+    for doc in matched_docs + references["docs"]:
         if doc.page_content not in unique_page_contents:
             unique_docs.append(doc)
             unique_page_contents.add(doc.page_content)
-    references["docs"] = unique_docs
+    references = {"queries": references["queries"] + queries, "docs": unique_docs}
 
     print("Queries:--------------------------")
-    queries = references["queries"]
     for query in queries:
         print(query)
 
@@ -152,55 +247,85 @@ def vector_search_agent(state: State):
     tasks[-1].done = True
     tasks[-1].done_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    new_task = Task(
-        agent = "communicator",
-        done=False,
-        description="AI팀의 진행상황을 사용자에게 보고하고, 사용자의 의견을 파악하기 위한 대화를 나눈다.",
-        done_at=""
-    )
-    tasks.append(new_task)
-
-    msg_str = f"[VECTOR SEARCH AGENT] 다음 질문에 대한 검색 완료: {queries}"
-    message = AIMessage(msg_str)
+    matched_count = len({doc.page_content for doc in matched_docs})
+    msg_str = f"[VECTOR SEARCH AGENT] 기준을 통과한 문서 조각: {matched_count}건. 이번 검색어: {queries}."
+    if missing_queries:
+        msg_str += f" 관련 자료를 찾지 못한 검색어: {missing_queries}."
     print(msg_str)
+    messages.append(AIMessage(msg_str))
 
-    messages.append(message)
+    ai_recommendation = ""
+    if missing_queries and not state.get("web_search_attempted", False):
+        tasks.append(Task(
+            agent="web_search_agent",
+            done=False,
+            description=f"{mission}\n벡터 DB에서 관련 자료를 찾지 못한 다음 검색어를 웹에서 찾아 보강한다: {missing_queries}",
+            done_at="",
+        ))
+    elif not matched_docs:
+        tasks.append(Task(
+            agent="communicator",
+            done=False,
+            description="웹 검색 후 벡터 DB를 다시 검색했지만 이번 요청에 관련된 문서를 확보하지 못했음을 보고한다.",
+            done_at="",
+        ))
+    else:
+        ai_recommendation = "이번 검색 결과가 사용자 요구사항을 충족하는지 확인하고, 자료가 충분하면 목차를 작성한다."
 
-    return {"messages":messages, "task_history":tasks, "references": references}
+    return {"messages":messages, "task_history":tasks, "references": references, "ai_recommendation":ai_recommendation}
+
+def vector_search_router(state: State):
+    next_task = state["task_history"][-1]
+    if next_task.agent in ("web_search_agent", "communicator") and not next_task.done:
+        return next_task.agent
+    return "business_analyst"
 
 def content_strategist(state: State):
     print("\n\n================= CONTENT STRATEGIST =================")
     task_history = state.get("task_history", [])
-
     if task_history == []:
         raise IndexError(f"Communicator 의 Task가 잘못 구성되었습니다. \n {state}")
-    if task_history[-1].agent != "content_strategist":
-        raise ValueError(f"Content Strategist가 아닌 agent가 목차 작성을 시도하고 있습니다. \n {task_history[-1]}")
+
+    task = task_history[-1]
+    if task.agent != "content_strategist":
+        raise ValueError(f"Content Strategist가 아닌 agent가 목차 작성을 시도하고 있습니다. \n {task}")
 
     content_strategist_system_prompt = PromptTemplate.from_template(
         """
-        너는 책을 쓰는 AI 팀의 콘텐츠 전략가(Content Strategist)로서,
-        이전 대화 내용을 바탕으로 사용자의 요구 사항을 분석하고, AI팀이 쓸 책의 세부 목차를 결정한다.
+        너는 책의 목차를 작성하는 콘텐츠 전략가다. 사용자 요구사항과 이번 작업에 맞는 Markdown 목차 하나를 작성한다.
+        기존 목차에서 일부만 바꾸라는 요청은 해당 항목만 교체하고, 나머지 줄은 원문 그대로 옮긴다.
 
-        지난 목차가 있다면 그 버전을 사용자의 요구에 맞게 수정하고, 없다면 새로운 목차를 제안한다.
-        목차를 작성하는 데 필요한 정보는 "챰고 자료" 에 있으므로 활용한다.
-        ------------------
-        -지난 목차: {outline}
-        ------------------
-        -이전 대화 내용: {messages}
-        ------------------
-        -참고 자료: {references}
+        - 새 목차를 쓸 때는 사용자 분량 요청과 템플릿의 DONE 구분자 앞 형식을 따른다. 분량 지정이 없으면 본문을 3~6장, 장마다 2~3절로 구성한다.
+        - 새로 쓴 절은 제목으로 정리하고, 설명이 필요하면 핵심을 한 줄로 덧붙인다.
+        - 참고문헌이 필요하면 제공된 참고 자료에서 관련 있는 URL만 사용한다. 사용할 출처가 없으면 참고문헌을 생략한다.
+        - 출력에는 완성된 목차와 필요한 참고문헌만 포함한다. 템플릿의 HTML 주석과 작성 안내는 생략한다. 후기와 평가는 목차 리뷰어가 담당한다.
+
+        사용자 요구사항: {user_request}
+        이번 작업: {task}
+        기존 목차: {outline}
+        사용자와 팀의 대화: {dialogue}
+        참고 자료: {references}
+        목차 템플릿: {outline_template}
+
+        책 제목부터 시작하여 각 항목을 한 번씩 작성한다.
+        마지막 줄에 ----------: DONE :----------을 단독으로 한 번 쓰고 그 줄에서 응답을 끝낸다.
         """
     )
     content_strategist_chain = content_strategist_system_prompt | llm | StrOutputParser()
 
+    user_request = state.get("user_request", "")
     messages = state["messages"]
     outline = get_outline(current_path)
+    with open(f"{current_path}/data/outline_template.md",'r',encoding="utf-8") as f:
+        outline_template = f.read()
 
     inputs = {
-        "messages" : messages,
+        "user_request" : user_request,
+        "task" : task.description,
+        "dialogue": user_dialogue(messages),
         "outline" : outline,
-        "references" : state.get("references", {"queries":[], "docs":[]})
+        "references": reference_excerpts(state.get("references", {})),
+        "outline_template" : outline_template,
     }
 
     gathered = ''
@@ -215,22 +340,91 @@ def content_strategist(state: State):
 
     save_outline(current_path, gathered)
 
-    content_strategist_message = f"[Content Strategist] 목차 작성 완료"
-    print(content_strategist_message)
+    if "----------: DONE :----------" in gathered:
+        review = gathered.split("----------: DONE :----------")[1]
+    else:
+        review = gathered[-200:]
+
+    content_strategist_message = f"[Content Strategist] 목차 작성 완료: outline 작성 완료\n {review}"
+    #print(content_strategist_message)
     messages.append(AIMessage(content_strategist_message))
 
     task_history[-1].done = True
     task_history[-1].done_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    new_task = Task(
-        agent = "communicator",
-        done=False,
-        description="AI 팀의 진행 상황을 사용자에게 보고하고, 사용자의 의견을 파악하기 위해 대화를 나눈다.",
-        done_at=""
-    )
-    task_history.append(new_task)
+    # new_task = Task(
+    #     agent = "communicator",
+    #     done=False,
+    #     description="AI 팀의 진행 상황을 사용자에게 보고하고, 사용자의 의견을 파악하기 위해 대화를 나눈다.",
+    #     done_at=""
+    # )
+    # task_history.append(new_task)
+    # print(new_task)
 
     return {"messages": messages, "task_history" : task_history}
+
+def outline_reviewer(state: State):
+    print("\n\n============ OUTLINE REVIEWER ============")
+
+    outline_reviewer_system_prompt = PromptTemplate.from_template(
+        """
+        너는 AI팀의 목차 리뷰어로서, AI팀이 작성한 목차(outline)를 검토하고 문제점을 지적한다.
+        
+        -outline이 사용자의 요구사항으르 충족시키는지 여부
+        -outline의 논리적인 흐름이 적절한지 여부
+        -근거에 기반하지 않은 내용이 있는지 여부
+        -주어진 참고자료(references)를 충분히 활용했는지 여부
+        -참고자료가 충분한지, 혹은 잘못된 참고자료가 있는지 여부
+        -example.com 같은 더미 URL이 있는지 여부
+        -실제 페이지 URL이 아닌 대표 URL로 되어있는 경우 삭제 해야 함. : 어떤 URL이 삭제되어야 하는지 명시.
+        -기타 리뷰 사항
+
+        결론과 다음 작업을 먼저 쓰고, 수정할 부분이나 부족한 근거만 세 문장 이내로 적어라.
+        추가 조사가 필요하면 vector_search_agent, 보고할 준비가 됐으면 communicator를 제안하라.
+
+        ----------------------------
+        user_request:{user_request}
+        ----------------------------
+        references:{references}
+        ----------------------------
+        outline:{outline}
+        ----------------------------
+        사용자와 팀의 대화: {dialogue}
+        """
+    )
+
+    user_request = state.get("user_request", None)
+    outline = get_outline(current_path)
+    references = state.get("references", {"queries": [], "docs":[]})
+    messages = state.get("messages", [])
+
+    inputs = {
+        "user_request":user_request,
+        "references": reference_excerpts(references),
+        "outline":outline,
+        "dialogue": user_dialogue(messages),
+    }
+
+    outline_reviewer_chain = outline_reviewer_system_prompt | llm
+    review = outline_reviewer_chain.stream(inputs)
+
+    gathered = None
+    for chunk in review:
+        print(chunk.text, end='')
+        if gathered is None:
+            gathered = chunk
+        else:
+            gathered += chunk
+
+    if '[OUTLINE REVIEW AGENT]' not in gathered.content:
+        gathered.content = f"[OUTLINE REVIEW AGENT] {gathered.content}"
+
+    print(gathered.content)
+    messages.append(gathered)
+
+    ai_recommendation = gathered.content
+
+    return {"messages" : messages, "ai_recommendation": ai_recommendation }
 
 def communicator(state: State):
     print("\n\n============ COMMUNICATOR ============")
@@ -238,8 +432,9 @@ def communicator(state: State):
     task_history = state.get("task_history", [])
     if task_history == []:
         raise IndexError(f"Communicator 의 Task가 잘못 구성되었습니다. \n {state}")
-    if task_history[-1].agent != "communicator":
-        raise ValueError(f"Communicator가 아닌 agent가 대화를 시도하고 있습니다. \n {task_history[-1]}")
+    task = task_history[-1]
+    if task.agent != "communicator":
+        raise ValueError(f"Communicator가 아닌 agent가 대화를 시도하고 있습니다. \n {task}")
     
     communicator_system_prompt = PromptTemplate.from_template(
         """
@@ -247,17 +442,29 @@ def communicator(state: State):
         AI 팀의 진행 상황을 사용자에게 보고하고, 사용자의 의견을 파악하기 위해 대화를 나눈다.
 
         사용자도 outline(목차)을 이미 보고 있으므로, 다시 출력할 필요는 없다.
+        작업 지시와 기록된 검색 결과를 근거로 답한다. 관련 자료가 0건이면 자료를 확보하지 못했다고 알린다.
         
+        작업 지시: {task_description}
         outline: {outline}
         --------------------------------
-        messages: {messages}
+        사용자와 팀의 대화: {dialogue}
+        사용자 요구사항과 분석가의 판단: {user_request}
+        이번 요청 진행 상황: {progress}
+        사용자가 지정한 언어와 분량에 맞춰 최신 질문에 답한다.
+        제목만 묻는 경우 현재 목차의 책 제목 한 줄만 반환한다.
         """
     )
 
     system_chain = communicator_system_prompt | llm
 
     messages = state["messages"]
-    inputs = {"messages": messages, "outline" : get_outline(current_path)}
+    inputs = {
+        "dialogue": user_dialogue(messages),
+        "user_request": state.get("user_request", ""),
+        "progress": turn_progress(messages),
+        "outline": get_outline(current_path),
+        "task_description": task.description,
+    }
 
     gathered = None
 
@@ -273,12 +480,13 @@ def communicator(state: State):
     if gathered is None:
         raise RuntimeError("Communicator가 응답을 생성하지 못했습니다.")
 
+    gathered.name = "communicator"
     messages.append(gathered)
 
     task_history[-1].done = True
     task_history[-1].done_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    return {"messages" : messages, "task_history":task_history}
+    return {"messages" : messages, "task_history":task_history, "supervisor_call_count" : 0}
 
 def web_search_agent(state: State):
     print("\n\n=================== WEB SEARCH AGENT ===================")
@@ -298,11 +506,8 @@ def web_search_agent(state: State):
 
         - 검색 목적: {mission}
         ----------------------------
-        - 과거 검색 내용: {references}
-        ----------------------------
-        - 이전 대화 내용: {messages}
-        ----------------------------
-        - 목차(outline): {outline}
+        - 최근 검색어: {queries}
+        - 목차 제목들: {outline}
         ----------------------------
         - 현재 시각: {current_time}
         ----------------------------
@@ -315,9 +520,8 @@ def web_search_agent(state: State):
 
     inputs = {
         "mission": task.description,
-        "references": state.get("references", {"queries":[], "docs":[]}),
-        "messages": messages,
-        "outline": get_outline(current_path),
+        "queries": state.get("references", {}).get("queries", [])[-5:],
+        "outline": outline_headings(),
         "current_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     }
 
@@ -325,43 +529,42 @@ def web_search_agent(state: State):
     web_search_chain = web_search_system_prompt | llm_with_web_search
     search_plans = web_search_chain.invoke(inputs)
 
-    queries = []
-    for tool_call in search_plans.tool_calls:
-        print("--------------- web search ---------------", tool_call)
-        args = tool_call["args"]
-
-        queries.append(args["query"])
-        _, json_path = web_search.invoke(args)
+    queries = list(dict.fromkeys(call["args"]["query"] for call in search_plans.tool_calls)) or [task.description]
+    result_count = 0
+    for query in queries:
+        print("--------------- web search ---------------", query)
+        results, json_path = web_search.invoke({"query": query})
         print('json_path:', json_path)
         add_web_pages_json_to_chroma(json_path)
+        result_count += len(results)
 
     tasks[-1].done = True
     tasks[-1].done_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    task_desc = "AI팀이 쓸 책의 세부 목차를 결정하기 위한 정보를 벡터 검색을 통해 찾아낸다."
-    task_desc += f" 다음 항목이 새로 추가되었다.\n: {queries}"
-
     new_task = Task(
         agent="vector_search_agent",
         done=False,
-        description=task_desc,
+        description=f"웹에서 보강을 시도한 다음 검색어로 벡터 DB를 다시 검색한다: {queries}",
         done_at=""
     )
     tasks.append(new_task)
 
-    msg_str = f"[WEB SEARCH AGENT] 다음 질문에 대한 검색 완료: {queries}"
+    msg_str = f"[WEB SEARCH AGENT] 검색어: {queries}, 웹 결과: {result_count}건."
     messages.append(AIMessage(msg_str))
 
-    return {"messages":messages, "task_history":tasks}
+    return {"messages": messages, "task_history": tasks, "web_search_attempted": True}
     
 graph_builder = StateGraph(State)
+graph_builder.add_node("business_analyst", business_analyst)
 graph_builder.add_node("supervisor", supervisor)
 graph_builder.add_node("communicator", communicator)
 graph_builder.add_node("content_strategist", content_strategist)
+graph_builder.add_node("outline_reviewer", outline_reviewer)
 graph_builder.add_node("vector_search_agent", vector_search_agent)
 graph_builder.add_node("web_search_agent", web_search_agent)
 
-graph_builder.add_edge(START, "supervisor")
+graph_builder.add_edge(START, "business_analyst")
+graph_builder.add_edge("business_analyst", "supervisor")
 graph_builder.add_conditional_edges(
     "supervisor",
     supervisor_router,
@@ -369,12 +572,20 @@ graph_builder.add_conditional_edges(
         "content_strategist": "content_strategist",
         "communicator" : "communicator",
         "vector_search_agent" : "vector_search_agent",
-        "web_search_agent" : "web_search_agent",
     }
 )
-graph_builder.add_edge("content_strategist", "communicator")
+graph_builder.add_edge("content_strategist", "outline_reviewer")
+graph_builder.add_edge("outline_reviewer", "business_analyst")
 graph_builder.add_edge("web_search_agent", "vector_search_agent")
-graph_builder.add_edge("vector_search_agent", "communicator")
+graph_builder.add_conditional_edges(
+    "vector_search_agent",
+    vector_search_router,
+    {
+        "web_search_agent": "web_search_agent",
+        "business_analyst": "business_analyst",
+        "communicator": "communicator",
+    },
+)
 graph_builder.add_edge("communicator", END)
 
 graph = graph_builder.compile()
@@ -392,7 +603,10 @@ state = State(
             """
         )
     ],
-    task_history=[]
+    task_history=[],
+    references={"queries": [], "docs": []},
+    user_request="",
+    web_search_attempted=False,
 )
 
 while True:
@@ -403,6 +617,7 @@ while True:
         break
 
     state["messages"].append(HumanMessage(user_input))
+    state["web_search_attempted"] = False
     state = graph.invoke(state)
 
     print("\n------------------------------------ MESSAGE COUNT\t", len(state["messages"]))
