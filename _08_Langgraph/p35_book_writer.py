@@ -32,18 +32,23 @@ def supervisor(state: State):
 
     supervisor_system_prompt = PromptTemplate.from_template(
         """
-        너는 AI 팀의 supervisor로서 AI 팀의 작업을 관리하고 지도한다.
-        사용자가 원하는 책을 써야 한다는 최종 목표를 염두에 두고,
-        사용자의 요구를 달성하기 위해 현재 해야 할 일이 무엇인지 결정한다.
+        너는 책 집필 팀의 supervisor다. 가장 최근 사용자 요청을 기준으로 다음에 실행할 에이전트 하나를 고른다.
+        이전 대화와 목차는 요청의 맥락을 파악하는 데 사용한다. 기존 목차는 사용자의 요청에 따라 수정할 수 있는 초안이다.
 
-        supervisor가 활용할 수 있는 agent는 다음과 같다.
-        - content_strategist: 사용자의 요구 사항이 명확해졌을 때 사용한다. AI 팀의 콘텐츠 전략을 결정하고, 전체 책의 목차(outline)를 작성한다.
-        - communicator: AI 팀에서 해야 할 일을 스스로 판단할 수 없을 때 사용한다.
-        사용자에게 진행 상황을 보고하고, 다음 지시를 물어본다.
-        - web_search_agent: 웹 검색을 통해 목차(outline) 작성에 필요한 정보를 확보한다.
-        - vector_search_agent: 벡터 DB 검색을 통해 목차(outline) 작성에 필요한 정보를 확보한다.
+        아래 기준을 위에서부터 적용한다.
+        1. 인사, 잡담, 책과 무관한 질문, 진행 상황이나 기존 목차에 대한 질문은 communicator를 선택한다.
+           책 주제나 요청이 아직 정해지지 않았으면 communicator가 필요한 정보를 묻게 한다.
+           예를 들어 목차나 앞선 대화 없이 사용자가 책을 쓰고 싶다고만 하면 책 주제를 먼저 물어본다.
+        2. 사용자가 프로젝트에 저장한 참고자료나 벡터 DB를 찾아 달라고 한 경우에만 vector_search_agent를 선택한다.
+           문서의 저장 여부는 검색 결과로 확인한다.
+        3. 책 작업을 위해 구체적인 주제의 자료 조사나 최신 공개 정보 확인을 요청하면 web_search_agent를 선택한다.
+           특정 보고서나 문서 제목만 제시한 경우에도 출처가 지정되지 않았다면 웹에서 찾아본다.
+           예를 들어 "책에 넣을 아폴로 11호 보고서를 찾아 줘"는 web_search_agent를 선택한다.
+        4. 책 주제를 알 수 있고 사용자가 목차 작성이나 수정을 원하면 content_strategist를 선택한다.
+        5. 위 조건으로 다음 작업을 판단하기 어려우면 communicator를 선택한다.
 
-        아래 내용을 고려하여, 현재 해야할 일이 무엇인지, 사용할 수 있는 agent를 단답으로 말하라.
+        Task 하나를 반환한다. agent에는 선택한 에이전트 이름을 적고, description에는 이번에 할 일을 한 문장으로 적는다.
+        done은 false, done_at은 빈 문자열로 반환한다.
         -----------------------------
         previous_outline: {outline}
         -----------------------------
@@ -51,15 +56,14 @@ def supervisor(state: State):
         """
     )
 
-    supervisor_chain = supervisor_system_prompt | llm.with_structured_output(Task)
-
     messages = state.get("messages", [])
-
     inputs = {
         "messages" : messages,
         "outline" : get_outline(current_path)
     }
 
+    supervisor_llm = llm.model_copy(update={"num_predict": 256})
+    supervisor_chain = supervisor_system_prompt | supervisor_llm.with_structured_output(Task)
     task = supervisor_chain.invoke(inputs)
     task_history = state.get("task_history", [])
     task_history.append(task)
@@ -179,11 +183,13 @@ def content_strategist(state: State):
         이전 대화 내용을 바탕으로 사용자의 요구 사항을 분석하고, AI팀이 쓸 책의 세부 목차를 결정한다.
 
         지난 목차가 있다면 그 버전을 사용자의 요구에 맞게 수정하고, 없다면 새로운 목차를 제안한다.
-
+        목차를 작성하는 데 필요한 정보는 "챰고 자료" 에 있으므로 활용한다.
         ------------------
         -지난 목차: {outline}
         ------------------
         -이전 대화 내용: {messages}
+        ------------------
+        -참고 자료: {references}
         """
     )
     content_strategist_chain = content_strategist_system_prompt | llm | StrOutputParser()
@@ -193,7 +199,8 @@ def content_strategist(state: State):
 
     inputs = {
         "messages" : messages,
-        "outline" : outline
+        "outline" : outline,
+        "references" : state.get("references", {"queries":[], "docs":[]})
     }
 
     gathered = ''
